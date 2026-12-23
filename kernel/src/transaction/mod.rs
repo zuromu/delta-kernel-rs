@@ -1282,11 +1282,23 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         // must be the larger of:
         // - The time at which the writer attempted the commit
         // - One millisecond later than the previous commit's inCommitTimestamp
-        Ok(self
+        let Some(prev_ict) = self
             .read_snapshot()?
             .reader()
             .get_in_commit_timestamp(engine)?
-            .map(|prev_ict| self.commit_timestamp.max(prev_ict + 1)))
+        else {
+            return Ok(None);
+        };
+        // The protocol requires the next ICT to be strictly greater than the previous one.
+        // Once the previous commit is at i64::MAX no larger value exists, so the write must
+        // fail instead of wrapping (or panicking with overflow checks enabled).
+        let next_ict = prev_ict.checked_add(1).ok_or_else(|| {
+            KernelError::invalid_transaction_state(format!(
+                "Cannot commit: previous inCommitTimestamp ({prev_ict}) is the maximum i64, \
+                 so no larger inCommitTimestamp can be assigned"
+            ))
+        })?;
+        Ok(Some(self.commit_timestamp.max(next_ict)))
     }
 
     /// Returns the commit version for this transaction.
@@ -4134,6 +4146,84 @@ mod tests {
             future_ict + 1,
             "CommitMetadata.in_commit_timestamp should be the computed ICT (prev_ict + 1), \
              not the wall-clock time"
+        );
+        Ok(())
+    }
+
+    #[apply(test_all_txn_modes)]
+    fn test_commit_fails_when_previous_ict_is_max(
+        helper: impl TransactionTestHelper,
+    ) -> Result<()> {
+        // GIVEN: a protocol-valid table whose only commit carries the largest possible ICT, so
+        // no larger monotonic ICT can be represented.
+        let state = helper.new_state(None);
+        let tempdir = tempfile::tempdir().unwrap();
+        let log_dir = tempdir.path().join("_delta_log");
+        std::fs::create_dir_all(&log_dir).unwrap();
+
+        let commit_info = serde_json::json!({
+            "commitInfo": {
+                "timestamp": 1000,
+                "operation": "WRITE",
+                "inCommitTimestamp": i64::MAX
+            }
+        });
+        let protocol = serde_json::json!({
+            "protocol": {
+                "minReaderVersion": 3,
+                "minWriterVersion": 7,
+                "readerFeatures": [],
+                "writerFeatures": ["inCommitTimestamp"]
+            }
+        });
+        let schema_json = serde_json::json!({
+            "type": "struct",
+            "fields": [{
+                "name": "id",
+                "type": "integer",
+                "nullable": true,
+                "metadata": {}
+            }]
+        });
+        let metadata = serde_json::json!({
+            "metaData": {
+                "id": "test-id",
+                "format": {"provider": "parquet", "options": {}},
+                "schemaString": schema_json.to_string(),
+                "partitionColumns": [],
+                "configuration": {
+                    "delta.enableInCommitTimestamps": "true"
+                }
+            }
+        });
+        let commit0 = format!("{commit_info}\n{protocol}\n{metadata}\n");
+        std::fs::write(log_dir.join("00000000000000000000.json"), commit0).unwrap();
+
+        let table_url = Url::from_directory_path(tempdir.path()).unwrap();
+        let engine = SyncEngine::new();
+        let snapshot = Snapshot::builder_for(table_url).build(&engine)?;
+        assert_eq!(
+            snapshot.reader().get_in_commit_timestamp(&engine)?,
+            Some(i64::MAX)
+        );
+
+        let (committer, captured_ts) = ICTCapturingCommitter::new();
+        let mut txn = helper.build_txn(
+            snapshot.update_table(UpdateTableOperation::Write, "test-engine", true),
+            &engine,
+        )?;
+        stage_dummy_file(&helper, &mut txn, &state)?;
+
+        // WHEN: the transaction commits.
+        let result = helper.commit(txn, &engine, &committer, &state);
+
+        // THEN: the commit fails with a checked error instead of panicking (overflow checks
+        // enabled) or wrapping to a smaller ICT (overflow checks disabled), and the committer is
+        // never asked to publish anything.
+        assert_result_error_with_message(result, "inCommitTimestamp");
+        assert!(
+            captured_ts.lock().unwrap().is_none(),
+            "the committer must not be called when the ICT cannot be advanced"
         );
         Ok(())
     }
