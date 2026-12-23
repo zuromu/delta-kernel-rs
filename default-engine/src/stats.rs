@@ -31,9 +31,6 @@ use delta_kernel::{KernelError, KernelResult};
 /// Maximum prefix length for string statistics (Delta protocol requirement).
 const STRING_PREFIX_LENGTH: usize = 32;
 
-/// Maximum expansion when searching for a valid max truncation point.
-const STRING_EXPANSION_LIMIT: usize = STRING_PREFIX_LENGTH * 2;
-
 /// ASCII DEL character (0x7F) - used as tie-breaker for max values when truncated char is ASCII.
 const ASCII_MAX_CHAR: char = '\x7F';
 
@@ -69,35 +66,15 @@ fn truncate_min_string(s: &str) -> &str {
 /// This ensures correct data skipping behavior: any string starting with the truncated prefix
 /// will compare <= the truncated max + tie-breaker.
 ///
-/// Returns `Cow::Borrowed` if no truncation needed (avoiding allocation), `Cow::Owned` when
-/// truncation is performed, or `None` if the string is too long to truncate safely.
+/// Returns `Cow::Borrowed` if no truncation needed (avoiding allocation) or if every position
+/// after the prefix is U+10FFFF, where no tie-breaker can upper-bound the string and the exact
+/// value is kept, and `Cow::Owned` when truncation is performed.
 fn truncate_max_string(s: &str) -> Option<Cow<'_, str>> {
     if s.len() <= STRING_PREFIX_LENGTH {
         return Some(Cow::Borrowed(s));
     }
 
-    // Start at STRING_PREFIX_LENGTH chars
-    let char_indices: Vec<(usize, char)> =
-        s.char_indices().take(STRING_EXPANSION_LIMIT + 1).collect();
-
-    // A string can exceed 32 bytes and still fit in 32 chars. With fewer than 32 chars,
-    // the search below would be empty and we'd lose the exact max.
-    if char_indices.len() <= STRING_PREFIX_LENGTH {
-        return Some(Cow::Borrowed(s));
-    }
-
-    // We can expand up to STRING_EXPANSION_LIMIT chars looking for a valid truncation point
-    let max_chars = char_indices.len().min(STRING_EXPANSION_LIMIT);
-
-    // Start from STRING_PREFIX_LENGTH and look for a valid truncation point
-    for len in STRING_PREFIX_LENGTH..=max_chars {
-        if len >= char_indices.len() {
-            // Reached end of string - return original
-            return Some(Cow::Borrowed(s));
-        }
-
-        let (_, next_char) = char_indices[len];
-
+    for (truncation_byte_idx, next_char) in s.char_indices().skip(STRING_PREFIX_LENGTH) {
         // If the character being truncated is U+10FFFF (max Unicode code point), we cannot
         // use this position. The tie-breaker must be >= the truncated char, but nothing is
         // greater than U+10FFFF. Include it in the prefix and check the next character.
@@ -106,7 +83,6 @@ fn truncate_max_string(s: &str) -> Option<Cow<'_, str>> {
             continue;
         }
 
-        let truncation_byte_idx = char_indices[len].0;
         let truncated = &s[..truncation_byte_idx];
 
         // Choose tie-breaker based on the character being truncated
@@ -119,8 +95,10 @@ fn truncate_max_string(s: &str) -> Option<Cow<'_, str>> {
         return Some(Cow::Owned(format!("{truncated}{tie_breaker}")));
     }
 
-    // Could not find a valid truncation point within expansion limit
-    None
+    // No valid truncation point exists: every position after the prefix is U+10FFFF. Keep the
+    // exact value, because a missing max leaves clustered columns without the statistics the
+    // protocol requires.
+    Some(Cow::Borrowed(s))
 }
 
 // ============================================================================
@@ -1401,7 +1379,7 @@ mod tests {
             Some(expected.as_str())
         );
 
-        // Retain the final searchable position at the expansion limit.
+        // A valid position after a run of U+10FFFF characters is still used.
         let prefix = "a".repeat(STRING_PREFIX_LENGTH);
         let max_chars = UTF8_MAX_CHAR.to_string().repeat(STRING_PREFIX_LENGTH);
         let valid_at_limit = format!("{prefix}{max_chars}beyond");
@@ -1411,9 +1389,21 @@ mod tests {
             Some(expected.as_str())
         );
 
-        // No bound exists when every searchable position is U+10FFFF.
+        // A valid position past the expansion limit is still used.
+        let valid_beyond_limit = format!("{prefix}{max_chars}{max_chars}beyond");
+        let expected = format!("{prefix}{max_chars}{max_chars}{ASCII_MAX_CHAR}");
+        assert_eq!(
+            truncate_max_string(&valid_beyond_limit).as_deref(),
+            Some(expected.as_str())
+        );
+
+        // Every searchable position is U+10FFFF: keep the exact value instead of publishing
+        // no upper bound, which would leave a clustered column without max statistics.
         let no_valid_bound = format!("{prefix}{max_chars}{UTF8_MAX_CHAR}");
-        assert_eq!(truncate_max_string(&no_valid_bound), None);
+        assert_eq!(
+            truncate_max_string(&no_valid_bound).as_deref(),
+            Some(no_valid_bound.as_str())
+        );
     }
 
     #[test]
