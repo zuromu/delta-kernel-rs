@@ -196,10 +196,25 @@ fn extract_min_scalar(data_type: &DataType, column: &ColumnChunkMetaData) -> Opt
         (PrimitiveType::Short, _) => return None,
         (PrimitiveType::Byte, Statistics::Int32(s)) => (*s.min_opt()? as i8).into(),
         (PrimitiveType::Byte, _) => return None,
-        (PrimitiveType::Float, Statistics::Float(s)) => s.min_opt()?.into(),
+        (PrimitiveType::Float, Statistics::Float(s)) => {
+            if !float_stats_are_safe(stats) {
+                return None;
+            }
+            s.min_opt()?.into()
+        }
         (PrimitiveType::Float, _) => return None,
-        (PrimitiveType::Double, Statistics::Double(s)) => s.min_opt()?.into(),
-        (PrimitiveType::Double, Statistics::Float(s)) => (*s.min_opt()? as f64).into(),
+        (PrimitiveType::Double, Statistics::Double(s)) => {
+            if !float_stats_are_safe(stats) {
+                return None;
+            }
+            s.min_opt()?.into()
+        }
+        (PrimitiveType::Double, Statistics::Float(s)) => {
+            if !float_stats_are_safe(stats) {
+                return None;
+            }
+            (*s.min_opt()? as f64).into()
+        }
         (PrimitiveType::Double, _) => return None,
         (PrimitiveType::Boolean, Statistics::Boolean(s)) => s.min_opt()?.into(),
         (PrimitiveType::Boolean, _) => return None,
@@ -251,10 +266,25 @@ fn extract_max_scalar(data_type: &DataType, column: &ColumnChunkMetaData) -> Opt
         (PrimitiveType::Short, _) => return None,
         (PrimitiveType::Byte, Statistics::Int32(s)) => (*s.max_opt()? as i8).into(),
         (PrimitiveType::Byte, _) => return None,
-        (PrimitiveType::Float, Statistics::Float(s)) => s.max_opt()?.into(),
+        (PrimitiveType::Float, Statistics::Float(s)) => {
+            if !float_stats_are_safe(stats) {
+                return None;
+            }
+            s.max_opt()?.into()
+        }
         (PrimitiveType::Float, _) => return None,
-        (PrimitiveType::Double, Statistics::Double(s)) => s.max_opt()?.into(),
-        (PrimitiveType::Double, Statistics::Float(s)) => (*s.max_opt()? as f64).into(),
+        (PrimitiveType::Double, Statistics::Double(s)) => {
+            if !float_stats_are_safe(stats) {
+                return None;
+            }
+            s.max_opt()?.into()
+        }
+        (PrimitiveType::Double, Statistics::Float(s)) => {
+            if !float_stats_are_safe(stats) {
+                return None;
+            }
+            (*s.max_opt()? as f64).into()
+        }
         (PrimitiveType::Double, _) => return None,
         (PrimitiveType::Boolean, Statistics::Boolean(s)) => s.max_opt()?.into(),
         (PrimitiveType::Boolean, _) => return None,
@@ -292,6 +322,22 @@ fn extract_nullcount(stats: Option<&Statistics>) -> Option<i64> {
     Some(stats?.null_count_opt()? as i64)
 }
 
+/// Floating-point footer min/max stats are only safe to use when the bounds come from current
+/// `min_value`/`max_value` fields and the footer proves the column chunk contains no NaN values.
+fn float_stats_are_safe(stats: &Statistics) -> bool {
+    if stats.is_min_max_deprecated() {
+        return false;
+    }
+    #[cfg(feature = "arrow-60")]
+    {
+        stats.nan_count_opt() == Some(0)
+    }
+    #[cfg(not(feature = "arrow-60"))]
+    {
+        let _ = stats;
+        false
+    }
+}
 enum StatBound {
     Min,
     Max,

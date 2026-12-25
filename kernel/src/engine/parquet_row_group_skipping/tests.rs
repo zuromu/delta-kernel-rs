@@ -2236,3 +2236,51 @@ fn checkpoint_filter_nested_struct_column_stats() {
         &NO_PARTITIONS
     ));
 }
+
+#[test]
+fn float_nan_row_group_is_not_pruned() {
+    use crate::arrow::array::Float64Array;
+    use crate::arrow::compute::filter_record_batch;
+    use crate::engine::arrow_expression::evaluate_expression::evaluate_predicate;
+
+    let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+        "f",
+        ArrowDataType::Float64,
+        true,
+    )]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(Float64Array::from(vec![1.5, f64::NAN]))],
+    )
+    .unwrap();
+    let mut writer = ArrowWriter::try_new(Vec::new(), schema, None).unwrap();
+    writer.write(&batch).unwrap();
+    let bytes: Bytes = writer.into_inner().unwrap().into();
+
+    let predicate = Predicate::gt(col!("f"), lit(2.0f64));
+
+    let unfiltered =
+        ParquetRecordBatchReaderBuilder::try_new_with_options(bytes.clone(), reader_options())
+            .unwrap()
+            .build()
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+    let mask = evaluate_predicate(&predicate, &unfiltered, false).unwrap();
+    assert_eq!(
+        filter_record_batch(&unfiltered, &mask).unwrap().num_rows(),
+        1
+    );
+
+    let filtered = ParquetRecordBatchReaderBuilder::try_new_with_options(bytes, reader_options())
+        .unwrap()
+        .with_row_group_filter(&predicate, None)
+        .build()
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let mask = evaluate_predicate(&predicate, &filtered, false).unwrap();
+    assert_eq!(filter_record_batch(&filtered, &mask).unwrap().num_rows(), 1);
+}
